@@ -1,5 +1,5 @@
 """
-BOT-SORT Kalman Filtresi — Kamikaze İHA Takip Modülü
+ByteTrack Kalman Filtresi — Kamikaze İHA Takip Modülü
 =====================================================
 
 8 boyutlu Kalman filtresi: [cx, cy, w, h, vx, vy, vw, vh]

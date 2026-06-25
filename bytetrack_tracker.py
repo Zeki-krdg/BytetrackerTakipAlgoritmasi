@@ -1,15 +1,16 @@
 """
-BOT-SORT Tracker — Kamikaze İHA Takip Sistemi
+ByteTrack Tracker — Kamikaze İHA Takip Sistemi
 ===============================================
 
 Çalışma mantığı:
-  SEARCH modu: YOLO her karede çalışır, hedef aranır.
-  TRACK modu:  Kalman her karede tahmin yapar, YOLO aralıklarla düzeltir.
-               YOLO tespiti SADECE Kalman tahminine yakınsa (IoU > eşik) kabul edilir.
-               Uzaktaki tespitler GÖRMEZDEN GELİNİR (false positive koruması).
+  SEARCH modu: Sadece Yüksek Güvenli (High-Conf > 0.30) tespitlerle hedefe kilitlenir.
+  TRACK modu (ByteTrack 2-Aşama): 
+      Aşama 1: Hedefin tahmin edilen konumuna yakın Yüksek Güvenli bir tespit aranır.
+      Aşama 2: Bulunamazsa, Düşük Güvenli (0.10 < conf < 0.30) tespitler aranır. 
+               Böylece hedef bulanıklaşsa bile takip kopmaz.
 
 Kullanım:
-    python botsort_tracker.py
+    python bytetrack_tracker.py
 """
 
 import cv2
@@ -18,23 +19,25 @@ from pathlib import Path
 import numpy as np
 # pyrefly: ignore [missing-import]
 from ultralytics import YOLO
-from botsort_kalman import KalmanBoxTracker, iou
+from bytetrack_kalman import KalmanBoxTracker
 
 import sys
 
 # ── Ayarlar ───────────────────────────────────────────────────────────────
 MODEL_PATH = Path(r"runs\detect\yolov11_egitimleri\best_yolo11n.pt")
 
-# Eğer komut satırından video verilmişse onu kullan, yoksa varsayılanı kullan
 if len(sys.argv) > 1:
     VIDEO_PATH = Path(sys.argv[1])
 else:
     VIDEO_PATH = Path("video/kamikaze.mp4")
 
-YOLO_CONF = 0.30             # 0.15 idi  YOLO güven eşiği (daha çok tespit, daha iyi kilitlenme)
-DETECT_INTERVAL = 2        # TRACK modunda kaç karede bir YOLO çalıştır (Daha sık kontrol = Kopmaz kilit)
-MATCH_DIST_THRESH = 100.0     # YOLO tespitini kabul etmek için max merkez mesafesi (Hızlı SİHA için genişlettik)
-MAX_MISSED_DETECTIONS = 30    # Kaç YOLO döngüsü hedefi bulamazsa SEARCH'e dön (Hemen pes etme)
+# ByteTrack Özel Güven (Confidence) Ayarları
+YOLO_CONF = 0.10             # YOLO çok düşük skorlu hedefleri de çıkarsın (Aşama 2 için)
+HIGH_CONF_THRESH = 0.30      # İlk kilitlenme ve Aşama 1 için eşik
+
+DETECT_INTERVAL = 2        # TRACK modunda kaç karede bir YOLO çalıştır
+MATCH_DIST_THRESH = 100.0     # Eşleştirme için max piksel mesafesi
+MAX_MISSED_DETECTIONS = 30    # Kaç YOLO döngüsü hedefi bulamazsa SEARCH'e dön
 
 
 def bbox_center(bbox):
@@ -42,15 +45,8 @@ def bbox_center(bbox):
     return (bbox[0] + bbox[2]) / 2.0, (bbox[1] + bbox[3]) / 2.0
 
 
-def match_detection(results, predicted_bbox, max_dist):
-    """YOLO sonuçlarından Kalman tahminine en yakın tespiti bul.
-
-    Merkez mesafesi kullanır (IoU yerine). Küçük nesneler için çok daha güvenilir.
-    SADECE mesafe < max_dist olan tespitler kabul edilir.
-
-    Returns:
-        (bbox_xyxy, conf) veya (None, 0.0)
-    """
+def match_detection_bytetrack(results, predicted_bbox, max_dist):
+    """ByteTrack mantığıyla 2 aşamalı eşleştirme."""
     if len(results[0].boxes) == 0:
         return None, 0.0
 
@@ -59,32 +55,35 @@ def match_detection(results, predicted_bbox, max_dist):
 
     pred_cx, pred_cy = bbox_center(predicted_bbox)
 
-    best_dist = float('inf')
-    best_idx = -1
+    # Tespitleri ikiye ayır
+    high_confs_idx = np.where(confs >= HIGH_CONF_THRESH)[0]
+    low_confs_idx = np.where((confs < HIGH_CONF_THRESH) & (confs >= YOLO_CONF))[0]
 
-    for i, box in enumerate(boxes):
-        det_cx, det_cy = bbox_center(box)
-        dist = np.sqrt((pred_cx - det_cx) ** 2 + (pred_cy - det_cy) ** 2)
-        if dist < best_dist:
-            best_dist = dist
-            best_idx = i
+    def find_closest(indices):
+        best_dist = float('inf')
+        best_idx = -1
+        for i in indices:
+            det_cx, det_cy = bbox_center(boxes[i])
+            dist = np.sqrt((pred_cx - det_cx) ** 2 + (pred_cy - det_cy) ** 2)
+            if dist < best_dist:
+                best_dist = dist
+                best_idx = i
+        
+        if best_idx >= 0 and best_dist <= max_dist:
+            return boxes[best_idx], float(confs[best_idx]), True
+        return None, 0.0, False
 
-    # Sadece Kalman tahminine YAKIN olan tespitleri kabul et
-    if best_idx >= 0 and best_dist <= max_dist:
-        return boxes[best_idx], float(confs[best_idx])
+    # 1. Aşama: Yüksek Güvenli Tespitlerle Eşleştirme
+    box, conf, matched = find_closest(high_confs_idx)
+    if matched:
+        return box, conf
+
+    # 2. Aşama: Bulunamazsa Düşük Güvenli Tespitlerle Eşleştirme (Kopmayı engeller)
+    box, conf, matched = find_closest(low_confs_idx)
+    if matched:
+        return box, conf
 
     return None, 0.0
-
-
-def find_any_detection(results):
-    """SEARCH modunda en yüksek güvenli tespiti seç."""
-    if len(results[0].boxes) == 0:
-        return None, 0.0
-
-    boxes = results[0].boxes.xyxy.cpu().numpy()
-    confs = results[0].boxes.conf.cpu().numpy()
-    best_idx = int(np.argmax(confs))
-    return boxes[best_idx], float(confs[best_idx])
 
 
 def main():
@@ -104,20 +103,19 @@ def main():
 
     total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
 
-    print("\n--- BOT-SORT TRACKER (Kalman + YOLO) ---\n")
+    print("\n--- BYTETRACK TRACKER (2-Aşamalı Eşleştirme) ---\n")
 
-    # Pencerenin oranları bozulmadan büyütülüp küçültülebilmesini sağlar
-    cv2.namedWindow("BOT-SORT Tracker", cv2.WINDOW_NORMAL | cv2.WINDOW_KEEPRATIO)
+    cv2.namedWindow("ByteTrack Tracker", cv2.WINDOW_NORMAL | cv2.WINDOW_KEEPRATIO)
 
-    # ── Takip Durumu ──────────────────────────────────────────────────────
-    STATE = "SEARCH"           # SEARCH veya TRACK
-    kalman = None              # KalmanBoxTracker instance
-    missed_detections = 0      # Ardışık YOLO kaçırma sayısı
+    STATE = "SEARCH"
+    kalman = None
+    missed_detections = 0
     frame_count = 0
     prev_time = time.time()
     lock_start_time = None
-    ignored_trackers = []      # 4 sn kilitlenilen hedefleri saklar
-    show_success_text = False  # Kilitlenme başarılı yazısının kalıcılığını tutar
+    ignored_trackers = []
+    show_success_text = False
+    last_yolo_conf = 0.0
 
     while cap.isOpened():
         ret, frame = cap.read()
@@ -128,20 +126,18 @@ def main():
         img_h, img_w = frame.shape[:2]
         draw_bbox = None
 
-        # Hedef Vuruş Alanı (Av) tanımı
         av_x1 = int(img_w * 0.25)
         av_y1 = int(img_h * 0.10)
         av_x2 = int(img_w * 0.75)
         av_y2 = int(img_h * 0.90)
 
-        # YOLO çalıştırılacak mı?
         run_yolo = (STATE == "SEARCH") or (STATE == "TRACK" and frame_count % DETECT_INTERVAL == 0)
         if run_yolo:
             results = model.predict(frame, conf=YOLO_CONF, verbose=False)
         else:
             results = None
 
-        # Ignored hedefleri güncelle
+        # Ignored hedefleri güncelle (Arka planda da ByteTrack eşleştirmesi kullanılır)
         active_ignored = []
         ignored_boxes_to_exclude = []
         ignored_boxes_to_draw = []
@@ -150,7 +146,7 @@ def main():
             ign_pred = ign_k.predict()
             
             if results is not None:
-                matched_box, matched_conf = match_detection(results, ign_pred, MATCH_DIST_THRESH)
+                matched_box, matched_conf = match_detection_bytetrack(results, ign_pred, MATCH_DIST_THRESH)
                 if matched_box is not None:
                     ign_k.update(matched_box)
                     ign['missed'] = 0
@@ -179,6 +175,9 @@ def main():
                 confs = results[0].boxes.conf.cpu().numpy()
                 
                 for i, box in enumerate(boxes):
+                    if confs[i] < HIGH_CONF_THRESH:
+                        continue # ByteTrack: Sadece yüksek skorlularla başlat
+                        
                     bcx, bcy = bbox_center(box)
                     is_ignored = False
                     for ign_box in ignored_boxes_to_exclude:
@@ -227,7 +226,7 @@ def main():
             draw_bbox = predicted
 
             if results is not None:
-                matched_box, matched_conf = match_detection(
+                matched_box, matched_conf = match_detection_bytetrack(
                     results, predicted, MATCH_DIST_THRESH
                 )
 
@@ -252,7 +251,7 @@ def main():
         # ==============================================================
         win_w, win_h = img_w, img_h
         try:
-            rect = cv2.getWindowImageRect("BOT-SORT Tracker")
+            rect = cv2.getWindowImageRect("ByteTrack Tracker")
             if rect[2] > 0 and rect[3] > 0:
                 win_w, win_h = rect[2], rect[3]
         except:
@@ -386,7 +385,7 @@ def main():
         if frame_count % 50 == 0:
             print(f"[Kare {frame_count:04d}/{total_frames}] {STATE} | FPS: {fps:.1f} | Miss: {missed_detections}")
 
-        cv2.imshow("BOT-SORT Tracker", frame)
+        cv2.imshow("ByteTrack Tracker", frame)
         if cv2.waitKey(1) & 0xFF in (27, ord('q')):
             break
 
