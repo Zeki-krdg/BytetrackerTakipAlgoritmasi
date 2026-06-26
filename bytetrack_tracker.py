@@ -24,7 +24,7 @@ from bytetrack_kalman import KalmanBoxTracker
 import sys
 
 # ── Ayarlar ───────────────────────────────────────────────────────────────
-MODEL_PATH = Path(r"runs\detect\yolov11_egitimleri\best_yolo11n.pt")
+MODEL_PATH = Path(r"C:\Users\ZEKİ\Desktop\bytetracker\runs\detect\best_yolov26n.pt")
 
 if len(sys.argv) > 1:
     VIDEO_PATH = Path(sys.argv[1])
@@ -35,7 +35,7 @@ else:
 YOLO_CONF = 0.10             # YOLO çok düşük skorlu hedefleri de çıkarsın (Aşama 2 için)
 HIGH_CONF_THRESH = 0.30      # İlk kilitlenme ve Aşama 1 için eşik
 
-DETECT_INTERVAL = 2        # TRACK modunda kaç karede bir YOLO çalıştır
+DETECT_INTERVAL = 5      # TRACK modunda kaç karede bir YOLO çalıştır
 MATCH_DIST_THRESH = 100.0     # Eşleştirme için max piksel mesafesi
 MAX_MISSED_DETECTIONS = 30    # Kaç YOLO döngüsü hedefi bulamazsa SEARCH'e dön
 
