@@ -24,7 +24,7 @@ from bytetrack_kalman import KalmanBoxTracker
 import sys
 
 # ── Ayarlar ───────────────────────────────────────────────────────────────
-MODEL_PATH = Path(r"C:\Users\ZEKİ\Desktop\bytetracker\runs\detect\best_yolov26n.pt")
+MODEL_PATH = Path(r"C:\Users\ZEKİ\Desktop\bytetracker\runs\detect\best_26n2.pt")
 
 if len(sys.argv) > 1:
     VIDEO_PATH = Path(sys.argv[1])
