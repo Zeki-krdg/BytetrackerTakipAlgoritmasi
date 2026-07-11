@@ -19,12 +19,33 @@ from pathlib import Path
 import numpy as np
 # pyrefly: ignore [missing-import]
 from ultralytics import YOLO
-from bytetrack_kalman import KalmanBoxTracker
-
 import sys
 
+class SimpleBoxTracker:
+    """Kalman filtresi olmadan basit bir BBox saklayıcısı (ByteTrack eşleşmesi için)"""
+    def __init__(self, bbox_xyxy):
+        self.bbox = bbox_xyxy
+        self.time_since_update = 0
+
+    def predict(self):
+        self.time_since_update += 1
+        return self.bbox
+
+    def update(self, bbox_xyxy):
+        self.bbox = bbox_xyxy
+        self.time_since_update = 0
+
+    def get_bbox(self):
+        return self.bbox
+
+    def get_confidence(self):
+        if self.time_since_update == 0:
+            return 1.0
+        return max(0.0, 0.96 ** self.time_since_update)
+
+
 # ── Ayarlar ───────────────────────────────────────────────────────────────
-MODEL_PATH = Path(r"C:\Users\ZEKİ\Desktop\bytetracker\runs\detect\best_26n2.pt")
+MODEL_PATH = Path(r"C:\Users\ZEKİ\Desktop\bytetracker\runs\detect\best (1).pt")
 
 if len(sys.argv) > 1:
     VIDEO_PATH = Path(sys.argv[1])
@@ -32,13 +53,14 @@ else:
     VIDEO_PATH = Path("video/kamikaze.mp4")
 
 # ByteTrack Özel Güven (Confidence) Ayarları
-YOLO_CONF = 0.10             # YOLO çok düşük skorlu hedefleri de çıkarsın (Aşama 2 için)
+YOLO_CONF = 0.30             # YOLO çok düşük skorlu hedefleri de çıkarsın (Aşama 2 için)
 HIGH_CONF_THRESH = 0.30      # İlk kilitlenme ve Aşama 1 için eşik
 
-DETECT_INTERVAL = 5      # TRACK modunda kaç karede bir YOLO çalıştır
+SEARCH_INTERVAL = 2      # SEARCH modunda kaç karede bir YOLO çalıştır (FPS'i yüksek tutmak için)
+DETECT_INTERVAL = 3      # TRACK modunda kaç karede bir YOLO çalıştır
 MATCH_DIST_THRESH = 100.0     # Eşleştirme için max piksel mesafesi
 MAX_MISSED_DETECTIONS = 30    # Kaç YOLO döngüsü hedefi bulamazsa SEARCH'e dön
-
+YOLO.imgsz= 640 
 
 def bbox_center(bbox):
     """[x1,y1,x2,y2] → (cx, cy)"""
@@ -108,7 +130,7 @@ def main():
     cv2.namedWindow("ByteTrack Tracker", cv2.WINDOW_NORMAL | cv2.WINDOW_KEEPRATIO)
 
     STATE = "SEARCH"
-    kalman = None
+    tracker = None
     missed_detections = 0
     frame_count = 0
     prev_time = time.time()
@@ -118,6 +140,7 @@ def main():
     last_yolo_conf = 0.0
     next_id = 1
     active_id = None
+    last_all_boxes = []
 
     while cap.isOpened():
         ret, frame = cap.read()
@@ -133,9 +156,15 @@ def main():
         av_x2 = int(img_w * 0.75)
         av_y2 = int(img_h * 0.90)
 
-        run_yolo = (STATE == "SEARCH") or (STATE == "TRACK" and frame_count % DETECT_INTERVAL == 0)
+        run_yolo = (STATE == "SEARCH" and frame_count % SEARCH_INTERVAL == 0) or \
+                   (STATE == "TRACK" and frame_count % DETECT_INTERVAL == 0)
+                   
         if run_yolo:
             results = model.predict(frame, conf=YOLO_CONF, verbose=False)
+            if len(results[0].boxes) > 0:
+                last_all_boxes = results[0].boxes.xyxy.cpu().numpy()
+            else:
+                last_all_boxes = []
         else:
             results = None
 
@@ -144,20 +173,20 @@ def main():
         ignored_boxes_to_exclude = []
         ignored_boxes_to_draw = []
         for ign in ignored_trackers:
-            ign_k = ign['kalman']
-            ign_pred = ign_k.predict()
+            ign_t = ign['tracker']
+            ign_pred = ign_t.predict()
             
             if results is not None:
                 matched_box, matched_conf = match_detection_bytetrack(results, ign_pred, MATCH_DIST_THRESH)
                 if matched_box is not None:
-                    ign_k.update(matched_box)
+                    ign_t.update(matched_box)
                     ign['missed'] = 0
                 else:
                     ign['missed'] += 1
                     
             if ign['missed'] < MAX_MISSED_DETECTIONS:
                 active_ignored.append(ign)
-                ign_bbox = ign_k.get_bbox()
+                ign_bbox = ign_t.get_bbox()
                 ignored_boxes_to_exclude.append(ign_bbox)
                 ignored_boxes_to_draw.append({'bbox': ign_bbox, 'id': ign.get('id', '?')})
                 
@@ -213,7 +242,7 @@ def main():
                 best_conf = best_conf_outside
 
             if best_box is not None:
-                kalman = KalmanBoxTracker(best_box)
+                tracker = SimpleBoxTracker(best_box)
                 STATE = "TRACK"
                 missed_detections = 0
                 draw_bbox = best_box
@@ -226,7 +255,7 @@ def main():
         #  TRACK MODU: Kalman tahmin + aralıklı YOLO düzeltme
         # ==============================================================
         elif STATE == "TRACK":
-            predicted = kalman.predict()
+            predicted = tracker.predict()
             draw_bbox = predicted
 
             if results is not None:
@@ -235,16 +264,16 @@ def main():
                 )
 
                 if matched_box is not None:
-                    kalman.update(matched_box)
-                    draw_bbox = kalman.get_bbox()
+                    tracker.update(matched_box)
+                    draw_bbox = tracker.get_bbox()
                     last_yolo_conf = matched_conf
                     missed_detections = 0
                 else:
                     missed_detections += 1
 
-            if missed_detections >= MAX_MISSED_DETECTIONS or kalman.get_confidence() < 0.50:
+            if missed_detections >= MAX_MISSED_DETECTIONS or tracker.get_confidence() < 0.50:
                 STATE = "SEARCH"
-                kalman = None
+                tracker = None
                 missed_detections = 0
                 draw_bbox = None
                 lock_start_time = None
@@ -307,6 +336,36 @@ def main():
         cv2.putText(frame, "AV:", (s_av_x1, s_av_y1 - 5),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 1)
 
+        # Diğer tüm tespitleri çiz
+        for box in last_all_boxes:
+            bcx, bcy = bbox_center(box)
+            is_tracked_or_ignored = False
+            
+            if draw_bbox is not None:
+                tcx, tcy = bbox_center(draw_bbox)
+                if np.sqrt((bcx - tcx)**2 + (bcy - tcy)**2) < MATCH_DIST_THRESH:
+                    is_tracked_or_ignored = True
+            
+            if not is_tracked_or_ignored:
+                for ign_box in ignored_boxes_to_exclude:
+                    icx, icy = bbox_center(ign_box)
+                    if np.sqrt((bcx - icx)**2 + (bcy - icy)**2) < MATCH_DIST_THRESH:
+                        is_tracked_or_ignored = True
+                        break
+
+            if not is_tracked_or_ignored:
+                bx1, by1, bx2, by2 = box
+                s_bx1, s_by1 = int(bx1 * scale_x), int(by1 * scale_y)
+                s_bx2, s_by2 = int(bx2 * scale_x), int(by2 * scale_y)
+                
+                s_bx1 = max(0, min(s_bx1, win_w - 1))
+                s_by1 = max(0, min(s_by1, win_h - 1))
+                s_bx2 = max(0, min(s_bx2, win_w - 1))
+                s_by2 = max(0, min(s_by2, win_h - 1))
+
+                cv2.rectangle(frame, (s_bx1, s_by1), (s_bx2, s_by2), (255, 0, 0), 2) # Mavi kutu
+                cv2.putText(frame, "Tespit", (s_bx1, max(20, s_by1 - 8)), cv2.FONT_HERSHEY_SIMPLEX, 0.4, (255, 0, 0), 1)
+
         if draw_bbox is not None and STATE == "TRACK":
             x1, y1, x2, y2 = draw_bbox
             cx = (x1 + x2) / 2.0
@@ -328,7 +387,7 @@ def main():
             s_x2, s_y2 = int(x2 * scale_x), int(y2 * scale_y)
             s_cx, s_cy = int(cx * scale_x), int(cy * scale_y)
 
-            conf = kalman.get_confidence()
+            conf = tracker.get_confidence()
             
             min_req_w = img_w * 0.05
             min_req_h = img_h * 0.05
@@ -367,9 +426,9 @@ def main():
                 cv2.imwrite(snap_name, frame)
                 print(f"[BİLGİ] 4 saniye kilitlenildi. Görüntü kaydedildi: {snap_name}")
                 
-                ignored_trackers.append({'kalman': kalman, 'missed': 0, 'id': active_id})
+                ignored_trackers.append({'tracker': tracker, 'missed': 0, 'id': active_id})
                 STATE = "SEARCH"
-                kalman = None
+                tracker = None
                 draw_bbox = None
                 lock_start_time = None
                 show_success_text = True
@@ -408,3 +467,5 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
